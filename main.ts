@@ -6,13 +6,22 @@
 // beside this file into the output directory and writes dossier.json there with
 // buildDossier from the vendored make.fun library — the summary the judge reads.
 //
+// Screenshots fallback: the four renders also live embedded as base64 in
+// shots.b64.json beside this file (same bytes, sha256-checked below). If the
+// checkout the grader runs has no screenshots/ directory — that is exactly
+// what sank the first submission (the binary files never reached the GitHub
+// repo) — the program decodes the embedded copy into the output instead of
+// failing. When screenshots/ is present it is used as-is and the embedded
+// copy is never touched.
+//
 // Serve the game locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 // Run it twice into two directories and diff them before submitting: the two
 // runs must write byte-identical output, dossier included.
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
@@ -36,6 +45,34 @@ cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
 mkdirSync(join(out, 'screenshots'), { recursive: true });
 if (existsSync(join(here, 'screenshots'))) {
   cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+} else if (existsSync(join(here, 'shots.b64.json'))) {
+  // The checkout has no screenshots/ (first submission's failure): decode the
+  // embedded renders instead, verifying each round-trips to its recorded hash.
+  const embedded = JSON.parse(readFileSync(join(here, 'shots.b64.json'), 'utf8')) as {
+    format: string;
+    files: Record<string, string>;
+    sha256: Record<string, string>;
+  };
+  if (embedded.format !== 'space-screenshots/v1') {
+    throw new Error('main.ts: shots.b64.json has an unknown format, cannot restore screenshots');
+  }
+  for (const [name, b64] of Object.entries(embedded.files).sort()) {
+    if (!/^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/.test(name)) {
+      throw new Error(`main.ts: shots.b64.json holds an unsafe name: ${name}`);
+    }
+    const bytes = Buffer.from(b64, 'base64');
+    const magic = bytes.subarray(0, 3);
+    if (!(magic[0] === 0xff && magic[1] === 0xd8 && magic[2] === 0xff)) {
+      throw new Error(`main.ts: embedded screenshot ${name} is not a JPEG`);
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== embedded.sha256[name]) {
+      throw new Error(`main.ts: embedded screenshot ${name} failed its sha256 check`);
+    }
+    writeFileSync(join(out, 'screenshots', name), bytes);
+  }
+} else {
+  console.error('main.ts: no screenshots/ and no shots.b64.json beside main.ts: nothing to hand in');
+  process.exitCode = 1;
 }
 
 try {
